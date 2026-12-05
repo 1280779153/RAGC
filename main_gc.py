@@ -1282,58 +1282,6 @@ class GNNModel(nn.Module):
         )
 
 
-# ============================================================
-# Data loading
-# ============================================================
-def load_local_crocodile_raw(dataset_root):
-    """Read the SNAP/MUSAE Crocodile CSV/JSON release, aligning by node ID."""
-    import csv
-    import json
-
-    folders = []
-    if os.environ.get("CROCODILE_DIR"):
-        folders.append(os.environ["CROCODILE_DIR"])
-    folders.extend([
-        os.path.join(dataset_root, "crocodile"),
-        os.path.join(dataset_root, "wikipedia", "crocodile"),
-        os.path.join(dataset_root, "WikipediaNetwork", "crocodile", "raw"),
-        r"C:/Users/付豪玉/Desktop/文字转语音/wikipedia/crocodile",
-    ])
-    filenames = ["musae_crocodile_edges.csv", "musae_crocodile_features.json",
-                 "musae_crocodile_target.csv"]
-    folder = next((p for p in folders if all(
-        os.path.isfile(os.path.join(p, f)) for f in filenames)), None)
-    if folder is None:
-        raise FileNotFoundError(
-            "Crocodile raw files not found. Put " + ", ".join(filenames) +
-            " in dataset/crocodile, or set CROCODILE_DIR to their folder."
-        )
-    with open(os.path.join(folder, filenames[1]), encoding="utf-8-sig") as f:
-        feature_dict = json.load(f)
-    with open(os.path.join(folder, filenames[2]), encoding="utf-8-sig", newline="") as f:
-        targets = {int(row["id"]): float(row["target"])
-                   for row in csv.DictReader(f)}
-    ids = sorted(targets)
-    if ids != list(range(len(ids))) or set(map(int, feature_dict)) != set(ids):
-        raise ValueError("Crocodile target/feature node IDs are missing or inconsistent.")
-    n = len(ids)
-    feature_dim = max((int(j) for values in feature_dict.values() for j in values),
-                      default=-1) + 1
-    if feature_dim == 0:
-        raise ValueError("Crocodile has no node features.")
-    x = torch.zeros((n, feature_dim), dtype=torch.float32)
-    for node, values in feature_dict.items():
-        if values:
-            x[int(node), torch.tensor(values, dtype=torch.long)] = 1.0
-    with open(os.path.join(folder, filenames[0]), encoding="utf-8-sig", newline="") as f:
-        edges = [(int(row["id1"]), int(row["id2"])) for row in csv.DictReader(f)]
-    edge_index = torch.tensor(edges, dtype=torch.long).reshape(-1, 2).t().contiguous()
-    if edge_index.numel() and (int(edge_index.min()) < 0 or int(edge_index.max()) >= n):
-        raise ValueError("Crocodile edge endpoint is outside the node range.")
-    y = torch.tensor([targets[i] for i in ids], dtype=torch.float64)
-    print(f"Reading local Crocodile files: {folder}")
-    return Data(x=x, y=y, edge_index=edge_index)
-
 
 def load_data(name):
     # Resolve dataset paths relative to this script, not the working directory.
@@ -1375,41 +1323,6 @@ def load_data(name):
             name=name
         )
 
-    elif nl == "crocodile":
-        # PyG provides raw continuous traffic targets for Crocodile, not the
-        # Geom-GCN classification version. Define a traffic-quantile task here:
-        # use 20/40/60/80 percentiles across all nodes, keeping equal targets
-        # in the same class. This is a constructed classification protocol,
-        # not an official classification split/label release.
-        data = load_local_crocodile_raw(path)
-        if not isinstance(data.x, torch.Tensor):
-            data.x = data.x.to_dense()
-        elif data.x.layout != torch.strided:
-            data.x = data.x.to_dense()
-        data.x = data.x.float()
-        traffic = data.y.detach().cpu().numpy().reshape(-1).astype(np.float64)
-        if traffic.size != data.num_nodes or not np.isfinite(traffic).all():
-            raise ValueError("Crocodile requires one finite traffic target per node.")
-        cutoffs = np.unique(np.quantile(traffic, [0.2, 0.4, 0.6, 0.8]))
-        groups = np.searchsorted(cutoffs, traffic, side="left")
-        # Remove empty intervals caused by tied quantiles; preserve target order.
-        _, labels = np.unique(groups, return_inverse=True)
-        data.y = torch.from_numpy(labels.astype(np.int64))
-        data.y_regression = torch.from_numpy(traffic.astype(np.float32))
-        num_classes = int(data.y.max().item()) + 1
-        if num_classes < 2:
-            raise ValueError("Crocodile traffic targets do not form multiple classes.")
-        data.edge_index = to_undirected(
-            data.edge_index, num_nodes=data.num_nodes
-        )
-        print(f"Loaded Crocodile: nodes={data.num_nodes}, "
-              f"directed_edges={data.num_edges}, features={data.num_features}, "
-              f"classes={num_classes}")
-        print("  Label protocol: five traffic-quantile bins; ties kept together. "
-              "Empty bins are removed if necessary. Existing random splits unchanged.")
-        print(f"  Quantile cutoffs: {cutoffs.tolist()}")
-        print(f"  Class counts: {torch.bincount(data.y).tolist()}")
-        return data.to(device), num_classes
 
     elif nl in ["blogcatalog", "blog_catalog"]:
         # Auto-download, or place attrs.npz, edgelist.txt and labels.txt in
@@ -1595,202 +1508,6 @@ def load_data(name):
     )
 
 
-# ============================================================
-# Spectral comparison
-# ============================================================
-def plot_ugc_spectral_comparison(
-    adj_orig,
-    adj_coarse_dict,
-    ds_name,
-    k=100
-):
-    def get_top_k_vals(
-        A,
-        k_val
-    ):
-        A = (
-            A + A.T
-        ) / 2
-
-        n = A.shape[0]
-
-        actual_k = min(
-            k_val,
-            n - 2
-        )
-
-        if actual_k <= 0:
-            return np.array([])
-
-        from scipy.sparse import csgraph
-
-        L = csgraph.laplacian(
-            A,
-            normed=False
-        )
-
-        try:
-            vals, _ = eigsh(
-                L,
-                k=actual_k,
-                which="LM",
-                tol=1e-4,
-                maxiter=n * 10
-            )
-
-        except Exception:
-            if sp.issparse(L):
-                L = L.toarray()
-
-            vals = np.linalg.eigvalsh(
-                L
-            )[-actual_k:]
-
-        return np.sort(
-            vals
-        )
-
-    plt.figure(
-        figsize=(10, 6)
-    )
-
-    colors = {
-        "Original": "black",
-        "10%": "#1f77b4",
-        "30%": "#ff7f0e",
-        "50%": "#d62728"
-    }
-
-    s_orig = get_top_k_vals(
-        adj_orig,
-        k
-    )
-
-    if s_orig.size == 0:
-        print(
-            f"Unable to compute eigenvalues for "
-            f"the original {ds_name} graph."
-        )
-        return
-
-    plt.plot(
-        np.arange(
-            1,
-            len(s_orig) + 1
-        ),
-        s_orig,
-        label="Original",
-        color=colors["Original"],
-        linewidth=2,
-        zorder=3
-    )
-
-    print(
-        f"--- Spectral Analysis: "
-        f"{ds_name.upper()} ---"
-    )
-
-    for ratio_label, adj_c in adj_coarse_dict.items():
-
-        s_c = get_top_k_vals(
-            adj_c,
-            k
-        )
-
-        if s_c.size == 0:
-            print(
-                f"  Ratio {ratio_label} | "
-                f"The coarsened graph is too small "
-                f"to compute eigenvalues."
-            )
-            continue
-
-        min_len = min(
-            len(s_orig),
-            len(s_c)
-        )
-
-        ree = np.mean(
-            np.abs(
-                s_orig[-min_len:] -
-                s_c[-min_len:]
-            ) /
-            (
-                s_orig[-min_len:] +
-                1e-9
-            )
-        )
-
-        print(
-            f"  Ratio {ratio_label} | "
-            f"REE: {ree:.6f}"
-        )
-
-        color = colors.get(
-            ratio_label,
-            None
-        )
-
-        plt.plot(
-            np.arange(
-                1,
-                len(s_c) + 1
-            ),
-            s_c,
-            label=(
-                f"Coarsened "
-                f"({ratio_label}, "
-                f"REE={ree:.3f})"
-            ),
-            linestyle="--",
-            color=color,
-            alpha=0.8
-        )
-
-    plt.yscale(
-        "log"
-    )
-
-    ax = plt.gca()
-
-    ax.yaxis.set_major_formatter(
-        ticker.ScalarFormatter()
-    )
-
-    ax.yaxis.get_major_formatter().set_scientific(
-        False
-    )
-
-    ax.yaxis.get_major_formatter().set_useOffset(
-        False
-    )
-
-    ax.yaxis.set_minor_formatter(
-        ticker.ScalarFormatter()
-    )
-
-    plt.xlabel(
-        "Eigenvalue Index"
-    )
-
-    plt.ylabel(
-        "Magnitude (Value)"
-    )
-
-    plt.title(
-        f"Spectrum & REE: "
-        f"{ds_name.upper()}"
-    )
-
-    plt.legend()
-
-    plt.grid(
-        True,
-        which="both",
-        ls="-",
-        alpha=0.2
-    )
-
 
 # ============================================================
 # Mean and standard deviation
@@ -1940,7 +1657,7 @@ if __name__ == "__main__":
     # ========================================================
 
 
-    datasets = ["pubmed"]
+    datasets = ["cora"]
 
     for ds_name in datasets:
 
@@ -2082,22 +1799,6 @@ if __name__ == "__main__":
                 last_ce = ce
                 last_num_c = num_c
 
-                # =================================================
-                # Hyperbolic Error
-                # Preserve the original behavior and compute it
-                # only when run_idx == 1
-                # =================================================
-                # HE disabled: if run_idx == 1:
-                # HE disabled: hes.append(
-                # HE disabled: compute_spectral_hyperbolic_error(
-                # HE disabled: x_raw,
-                # HE disabled: data_orig.edge_index,
-                # HE disabled: ce,
-                # HE disabled: ew,
-                # HE disabled: cmap,
-                # HE disabled: num_c
-                # HE disabled: )
-                # HE disabled: )
 
                 # =================================================
                 # Supernode impurity
@@ -2112,19 +1813,7 @@ if __name__ == "__main__":
                     )
                 )
 
-                # =================================================
-                # Edge purity
-                # =================================================
-                ep, eimp, num_ie = compute_edge_purity(
-                    data_orig.edge_index,
-                    cmap,
-                    data_orig.y,
-                    tr_mask=tr_mask
-                )
 
-                edge_purities.append(
-                    ep
-                )
 
                 # =================================================
                 # GCN
@@ -2211,10 +1900,6 @@ if __name__ == "__main__":
                                     ]
                                 ).float().mean().item()
 
-                # print(
-                #     "acc:",
-                #     final_te
-                # )
 
                 accs.append(
                     final_te
@@ -2273,14 +1958,13 @@ if __name__ == "__main__":
             )
 
 
-            # HE disabled: no HE statistics are computed.
+
 
             print(
                 f"  Ratio {r:.2f} | "
                 f"Acc "
                 f"{acc_mean:.4f} ± "
                 f"{acc_std:.4f} | "
-                f"HE disabled | "
                 f"Coarsen Time "
                 f"{time_mean:.4f} ± "
                 f"{time_std:.4f}s"
@@ -2294,18 +1978,4 @@ if __name__ == "__main__":
 
 
 
-        # ========================================================
-        # Spectral comparison
-        # ========================================================
-        # try:
-        #     plot_ugc_spectral_comparison(
-        #         adj_orig_sp,
-        #         coarse_adjs_for_plot,
-        #         ds_name,
-        #         k=100
-        #     )
-        #
-        # except Exception as e:
-        #     print(
-        #         f"Plot generation failed: {e}"
-        #     )
+
